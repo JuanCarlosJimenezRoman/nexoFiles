@@ -6,11 +6,14 @@ import java.util.*;
 import java.util.zip.*;
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry;
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream;
+import org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream;
 import org.apache.commons.compress.compressors.gzip.GzipCompressorInputStream;
+import org.apache.commons.compress.compressors.xz.XZCompressorInputStream;
 import org.apache.commons.compress.archivers.sevenz.SevenZFile;
 import org.apache.commons.compress.archivers.sevenz.SevenZArchiveEntry;
 import com.github.junrar.Archive;
 import com.github.junrar.rarfile.FileHeader;
+import net.lingala.zip4j.exception.ZipException;
 import static java.nio.file.LinkOption.NOFOLLOW_LINKS;
 
 /** Disk-only operations. Call from an I/O worker. Never overwrite existing files. */
@@ -28,6 +31,11 @@ public final class FileEngine {
         public void check() {}
         public void advance(long bytes, String name) {}
     };
+
+    /** The archive needs a password, or the one supplied is wrong. */
+    public static final class PasswordRequired extends IOException {
+        public PasswordRequired(String message, Throwable cause) { super(message, cause); }
+    }
 
     public static String validateName(String name) throws IOException {
         if (name == null || name.trim().isEmpty() || name.equals(".") || name.equals("..")
@@ -79,17 +87,33 @@ public final class FileEngine {
         return Files.move(from, to).toFile();
     }
 
+    public static final String TRASH_PREFIX = ".nexo-trash-";
+    public static final String STAGE_PREFIX = ".nexo-stage-";
+    private static final int UUID_LENGTH = 36;
+
     /** Move an item beside itself to a hidden recoverable name on the same volume. */
     public static File trash(File source) throws IOException {
         Path from = checkSource(source);
-        Path target = from.resolveSibling(".nexo-trash-" + UUID.randomUUID() + "-" + from.getFileName());
+        Path target = from.resolveSibling(TRASH_PREFIX + UUID.randomUUID() + "-" + from.getFileName());
         return Files.move(from, target).toFile();
     }
-    public static File restoreTrash(File trashed, String originalName) throws IOException {
-        Path from = checkSource(trashed);
-        Path target = from.resolveSibling(validateName(originalName));
-        if (exists(target)) throw new FileAlreadyExistsException(target.toString());
-        return Files.move(from, target).toFile();
+    /** Original location encoded in a trashed name, or null when the name is not ours. */
+    public static File trashOrigin(File trashed) {
+        String name = trashed.getName();
+        int start = TRASH_PREFIX.length() + UUID_LENGTH;
+        if (!name.startsWith(TRASH_PREFIX) || name.length() <= start + 1 || name.charAt(start) != '-') return null;
+        try { UUID.fromString(name.substring(TRASH_PREFIX.length(), start)); }
+        catch (IllegalArgumentException invalid) { return null; }
+        return new File(trashed.getParentFile(), name.substring(start + 1));
+    }
+    /** Move an item to an exact path. Never replaces an existing item. */
+    public static File moveTo(File source, File target, Progress p) throws IOException {
+        validateName(target.getName());
+        Path from = checkSource(source), dest = realFolder(target.getParentFile());
+        checkDestination(from, dest);
+        Path to = dest.resolve(target.getName());
+        if (exists(to)) throw new FileAlreadyExistsException(to.toString());
+        return moveExact(from, to, p);
     }
 
     /** Preflight every name, then rename. On failure attempt rollback of completed items. */
@@ -142,8 +166,10 @@ public final class FileEngine {
     public static File copy(File source, File targetDir, Progress progress) throws IOException {
         Path from = checkSource(source), dest = realFolder(targetDir);
         checkDestination(from, dest);
-        Path finalPath = unique(dest.toFile(), from.getFileName().toString()).toPath();
-        Path staging = Files.createTempDirectory(dest, ".nexo-stage-");
+        return copyExact(from, unique(dest.toFile(), from.getFileName().toString()).toPath(), progress);
+    }
+    private static File copyExact(Path from, Path finalPath, Progress progress) throws IOException {
+        Path staging = Files.createTempDirectory(finalPath.getParent(), STAGE_PREFIX);
         Path staged = staging.resolve("item");
         try {
             copyTree(from, staged, progress);
@@ -174,11 +200,13 @@ public final class FileEngine {
         Path from = checkSource(source), dest = realFolder(targetDir);
         checkDestination(from, dest);
         if (dest.equals(from.getParent())) return source;
-        Path target = unique(dest.toFile(), from.getFileName().toString()).toPath();
+        return moveExact(from, unique(dest.toFile(), from.getFileName().toString()).toPath(), p);
+    }
+    private static File moveExact(Path from, Path target, Progress p) throws IOException {
         p.check();
         // Rename is preferred, but only within the same file store.
         boolean sameStore = false;
-        try { sameStore = Files.getFileStore(from).equals(Files.getFileStore(dest)); } catch (IOException ignored) {}
+        try { sameStore = Files.getFileStore(from).equals(Files.getFileStore(target.getParent())); } catch (IOException ignored) {}
         if (sameStore) {
             try { return Files.move(from, target).toFile(); }
             catch (FileAlreadyExistsException conflict) { throw conflict; }
@@ -187,11 +215,11 @@ public final class FileEngine {
             }
         }
         // Commit an entire copy before removing any source. Retain destination if removal fails.
-        File copied = copy(source, targetDir, p);
+        File copied = copyExact(from, target, p);
         p.check();
         verifyTree(from, copied.toPath(), p);
         p.check();
-        try { delete(source, NONE); }
+        try { delete(from.toFile(), NONE); }
         catch (IOException failure) { throw new IOException("Copia creada en " + copied + "; el origen no se eliminó por completo", failure); }
         return copied;
     }
@@ -269,7 +297,7 @@ public final class FileEngine {
         }
         return name;
     }
-    public static List<String> zipEntries(File archive, Progress p) throws IOException {
+    private static List<String> zipEntries(File archive, Progress p) throws IOException {
         List<String> result = new ArrayList<>();
         try (ZipFile zip = new ZipFile(archive)) {
             Enumeration<? extends ZipEntry> entries = zip.entries();
@@ -281,12 +309,11 @@ public final class FileEngine {
         }
         return result;
     }
-    public static File extractZip(File archive, File destination, Progress p) throws IOException {
+    private static File extractZip(File archive, File destination, String password, Progress p) throws IOException {
+        if (isEncryptedZip(archive)) return extractEncryptedZip(archive, destination, password, p);
         Path dest = realFolder(destination);
-        String name = archive.getName().replaceFirst("(?i)\\.zip$", "");
-        if (name.isEmpty()) name = "Extraído";
-        Path target = unique(dest.toFile(), name).toPath();
-        Path staging = Files.createTempDirectory(dest, ".nexo-stage-");
+        Path target = unique(dest.toFile(), archiveBaseName(archive)).toPath();
+        Path staging = Files.createTempDirectory(dest, STAGE_PREFIX);
         try (ZipFile zip = new ZipFile(archive)) {
             int count = 0;
             long remaining = MAX_ZIP_BYTES;
@@ -318,11 +345,102 @@ public final class FileEngine {
         }
     }
 
-    public static List<String> tarEntries(File archive, Progress p) throws IOException {
+    private static final String[][] ARCHIVE_SUFFIXES = {
+        {".tar.gz", "tgz"}, {".tgz", "tgz"}, {".tar.bz2", "tbz"}, {".tbz2", "tbz"}, {".tbz", "tbz"},
+        {".tar.xz", "txz"}, {".txz", "txz"}, {".tar", "tar"}, {".zip", "zip"}, {".7z", "7z"}, {".rar", "rar"},
+        {".gz", "gz"}, {".bz2", "bz2"}, {".xz", "xz"}
+    };
+    private static String[] archiveSuffix(String name) {
+        String lower = name.toLowerCase(Locale.ROOT);
+        for (String[] pair : ARCHIVE_SUFFIXES) if (lower.endsWith(pair[0])) return pair;
+        return null;
+    }
+    public static boolean isArchive(String name) { return archiveSuffix(name) != null; }
+    private static String archiveKind(File archive) throws IOException {
+        String[] pair = archiveSuffix(archive.getName());
+        if (pair == null) throw new IOException("Formato de archivo no compatible");
+        return pair[1];
+    }
+    private static String archiveBaseName(File archive) {
+        String[] pair = archiveSuffix(archive.getName());
+        String name = pair == null ? archive.getName() : archive.getName().substring(0, archive.getName().length() - pair[0].length());
+        return name.isEmpty() ? "Extraído" : name;
+    }
+
+    /** List the paths in an archive; folders end in "/". */
+    public static List<String> archiveEntries(File archive, Progress p) throws IOException {
+        String kind = archiveKind(archive);
+        switch (kind) {
+            case "zip": return zipEntries(archive, p);
+            case "7z": return sevenZEntries(archive, p);
+            case "rar": return rarEntries(archive, p);
+            case "gz": case "bz2": case "xz": return List.of(archiveBaseName(archive));
+            default: return tarEntries(archive, kind, p);
+        }
+    }
+    /** Extract beside existing items. A null or empty password means none. */
+    public static File extractArchive(File archive, File destination, String password, Progress p) throws IOException {
+        String secret = password == null || password.isEmpty() ? null : password;
+        String kind = archiveKind(archive);
+        switch (kind) {
+            case "zip": return extractZip(archive, destination, secret, p);
+            case "7z": return extractSevenZ(archive, destination, secret, p);
+            case "rar": return extractRar(archive, destination, secret, p);
+            case "gz": case "bz2": case "xz": return extractSingle(archive, destination, kind, p);
+            default: return extractTar(archive, destination, kind, p);
+        }
+    }
+
+    private static InputStream decompress(File archive, String kind) throws IOException {
+        InputStream raw = new BufferedInputStream(Files.newInputStream(archive.toPath()));
+        try {
+            switch (kind) {
+                case "gz": case "tgz": return new GzipCompressorInputStream(raw, true);
+                case "bz2": case "tbz": return new BZip2CompressorInputStream(raw, true);
+                case "xz": case "txz": return new XZCompressorInputStream(raw, true);
+                default: return raw;
+            }
+        } catch (IOException | RuntimeException failure) { raw.close(); throw failure; }
+    }
+    /** Resolve an entry inside staging, refusing traversal and duplicates. */
+    private static Path stagedEntry(Path staging, String name, Set<Path> seen) throws IOException {
+        Path to = staging.resolve(validateZipPath(name)).normalize();
+        if (!to.startsWith(staging) || to.equals(staging) || !seen.add(to)) throw new IOException("Ruta ambigua o insegura: " + name);
+        return to;
+    }
+
+    private static boolean isEncryptedZip(File archive) throws IOException {
+        try (net.lingala.zip4j.ZipFile zip = new net.lingala.zip4j.ZipFile(archive)) { return zip.isEncrypted(); }
+        catch (ZipException unreadable) { return false; } // java.util.zip will report the real error.
+    }
+    private static File extractEncryptedZip(File archive, File destination, String password, Progress p) throws IOException {
+        if (password == null) throw new PasswordRequired("El ZIP necesita contraseña", null);
+        Path dest = realFolder(destination);
+        Path target = unique(dest.toFile(), archiveBaseName(archive)).toPath();
+        Path staging = Files.createTempDirectory(dest, STAGE_PREFIX);
+        try (net.lingala.zip4j.ZipFile zip = new net.lingala.zip4j.ZipFile(archive, password.toCharArray())) {
+            int count = 0; long remaining = MAX_ZIP_BYTES; Set<Path> seen = new HashSet<>();
+            for (net.lingala.zip4j.model.FileHeader entry : zip.getFileHeaders()) {
+                p.check(); if (++count > MAX_ZIP_ENTRIES) throw new IOException("ZIP demasiado grande");
+                Path to = stagedEntry(staging, entry.getFileName(), seen);
+                if (entry.isDirectory()) { Files.createDirectories(to); continue; }
+                Files.createDirectories(to.getParent());
+                try (InputStream in = zip.getInputStream(entry); OutputStream out = Files.newOutputStream(to, StandardOpenOption.CREATE_NEW)) {
+                    remaining -= transfer(in, out, p, entry.getFileName(), remaining);
+                }
+            }
+            p.check(); return Files.move(staging, target).toFile();
+        } catch (ZipException e) {
+            if (e.getType() == ZipException.Type.WRONG_PASSWORD) throw new PasswordRequired("Contraseña incorrecta", e);
+            throw e;
+        } finally { cleanStage(staging); }
+    }
+
+    private static List<String> tarEntries(File archive, String kind, Progress p) throws IOException {
         List<String> result = new ArrayList<>();
-        try (TarArchiveInputStream in = new TarArchiveInputStream(new BufferedInputStream(Files.newInputStream(archive.toPath())))) {
+        try (TarArchiveInputStream in = new TarArchiveInputStream(decompress(archive, kind))) {
             TarArchiveEntry entry;
-            while ((entry = in.getNextTarEntry()) != null) {
+            while ((entry = in.getNextEntry()) != null) {
                 p.check();
                 if (result.size() >= MAX_ZIP_ENTRIES) throw new IOException("Archivo demasiado grande");
                 result.add(validateZipPath(entry.getName()));
@@ -330,38 +448,47 @@ public final class FileEngine {
         }
         return result;
     }
-    public static File extractTar(File archive, File destination, Progress p) throws IOException {
+    private static File extractTar(File archive, File destination, String kind, Progress p) throws IOException {
         Path dest = realFolder(destination);
-        String name = archive.getName().replaceFirst("(?i)\\.tar$", "");
-        Path target = unique(dest.toFile(), name.isEmpty() ? "Extraído" : name).toPath();
-        Path staging = Files.createTempDirectory(dest, ".nexo-stage-");
-        try (TarArchiveInputStream in = new TarArchiveInputStream(new BufferedInputStream(Files.newInputStream(archive.toPath())))) {
+        Path target = unique(dest.toFile(), archiveBaseName(archive)).toPath();
+        Path staging = Files.createTempDirectory(dest, STAGE_PREFIX);
+        try (TarArchiveInputStream in = new TarArchiveInputStream(decompress(archive, kind))) {
             TarArchiveEntry entry; int count = 0; long remaining = MAX_ZIP_BYTES; Set<Path> seen = new HashSet<>();
-            while ((entry = in.getNextTarEntry()) != null) {
+            while ((entry = in.getNextEntry()) != null) {
                 p.check(); if (++count > MAX_ZIP_ENTRIES) throw new IOException("Archivo demasiado grande");
                 if (entry.isSymbolicLink() || entry.isLink()) throw new IOException("No se extraen enlaces desde TAR");
-                Path to = staging.resolve(validateZipPath(entry.getName())).normalize();
-                if (!to.startsWith(staging) || to.equals(staging) || !seen.add(to)) throw new IOException("Ruta TAR ambigua o insegura");
-                if (entry.isDirectory()) Files.createDirectories(to);
-                else {
-                    Files.createDirectories(to.getParent());
-                    try (OutputStream out = Files.newOutputStream(to, StandardOpenOption.CREATE_NEW)) { remaining -= transfer(in, out, p, entry.getName(), remaining); }
-                }
+                Path to = stagedEntry(staging, entry.getName(), seen);
+                if (entry.isDirectory()) { Files.createDirectories(to); continue; }
+                Files.createDirectories(to.getParent());
+                try (OutputStream out = Files.newOutputStream(to, StandardOpenOption.CREATE_NEW)) { remaining -= transfer(in, out, p, entry.getName(), remaining); }
             }
             p.check(); return Files.move(staging, target).toFile();
         } finally { cleanStage(staging); }
     }
-    public static File extractGzip(File archive, File destination, Progress p) throws IOException {
-        Path dest = realFolder(destination); String name = archive.getName().replaceFirst("(?i)\\.gz$", "");
-        Path target = unique(dest.toFile(), name.isEmpty() ? "Extraído" : name).toPath();
-        Path temp = Files.createTempFile(dest, ".nexo-stage-", ".tmp");
-        try (InputStream in = new GzipCompressorInputStream(new BufferedInputStream(Files.newInputStream(archive.toPath()))); OutputStream out = Files.newOutputStream(temp)) {
-            transfer(in, out, p, name, MAX_ZIP_BYTES); p.check(); return Files.move(temp, target).toFile();
+    private static File extractSingle(File archive, File destination, String kind, Progress p) throws IOException {
+        Path dest = realFolder(destination);
+        String name = archiveBaseName(archive);
+        Path target = unique(dest.toFile(), name).toPath();
+        Path temp = Files.createTempFile(dest, STAGE_PREFIX, ".tmp");
+        try {
+            try (InputStream in = decompress(archive, kind); OutputStream out = Files.newOutputStream(temp)) { transfer(in, out, p, name, MAX_ZIP_BYTES); }
+            p.check(); return Files.move(temp, target).toFile();
         } finally { cleanStage(temp); }
     }
-    public static List<String> sevenZEntries(File archive, Progress p) throws IOException {
+
+    private static SevenZFile openSevenZ(File archive, String password) throws IOException {
+        SevenZFile.Builder builder = SevenZFile.builder().setFile(archive);
+        if (password != null) builder.setPassword(password.toCharArray());
+        try { return builder.get(); }
+        catch (org.apache.commons.compress.PasswordRequiredException e) { throw new PasswordRequired("El 7z necesita contraseña", e); }
+        catch (IOException e) {
+            if (password != null) throw new PasswordRequired("Contraseña incorrecta o 7z dañado", e);
+            throw e;
+        }
+    }
+    private static List<String> sevenZEntries(File archive, Progress p) throws IOException {
         List<String> result = new ArrayList<>();
-        try (SevenZFile seven = new SevenZFile(archive)) {
+        try (SevenZFile seven = openSevenZ(archive, null)) {
             for (SevenZArchiveEntry entry : seven.getEntries()) {
                 p.check(); if (result.size() >= MAX_ZIP_ENTRIES) throw new IOException("Archivo demasiado grande");
                 result.add(validateZipPath(entry.getName() + (entry.isDirectory() && !entry.getName().endsWith("/") ? "/" : "")));
@@ -369,56 +496,82 @@ public final class FileEngine {
         }
         return result;
     }
-    public static File extractSevenZ(File archive, File destination, Progress p) throws IOException {
-        Path dest = realFolder(destination); String name = archive.getName().replaceFirst("(?i)\\.7z$", "");
-        Path target = unique(dest.toFile(), name.isEmpty() ? "Extraído" : name).toPath();
-        Path staging = Files.createTempDirectory(dest, ".nexo-stage-");
-        try (SevenZFile seven = new SevenZFile(archive)) {
+    private static File extractSevenZ(File archive, File destination, String password, Progress p) throws IOException {
+        Path dest = realFolder(destination);
+        Path target = unique(dest.toFile(), archiveBaseName(archive)).toPath();
+        Path staging = Files.createTempDirectory(dest, STAGE_PREFIX);
+        try (SevenZFile seven = openSevenZ(archive, password)) {
             int count = 0; long remaining = MAX_ZIP_BYTES; Set<Path> seen = new HashSet<>();
-            for (SevenZArchiveEntry entry : seven.getEntries()) {
+            SevenZArchiveEntry entry;
+            // Sequential reads keep solid archives linear instead of re-decoding every block.
+            while ((entry = nextSevenZ(seven, password)) != null) {
                 p.check(); if (++count > MAX_ZIP_ENTRIES) throw new IOException("Archivo demasiado grande");
-                Path to = staging.resolve(validateZipPath(entry.getName())).normalize();
-                if (!to.startsWith(staging) || to.equals(staging) || !seen.add(to)) throw new IOException("Ruta 7z ambigua o insegura");
-                if (entry.isDirectory()) Files.createDirectories(to);
-                else {
-                    if (entry.getSize() > remaining) throw new IOException("7z excede 20 GiB extraídos");
-                    Files.createDirectories(to.getParent());
-                    try (InputStream in = seven.getInputStream(entry); OutputStream out = Files.newOutputStream(to, StandardOpenOption.CREATE_NEW)) { remaining -= transfer(in, out, p, entry.getName(), remaining); }
+                Path to = stagedEntry(staging, entry.getName(), seen);
+                if (entry.isDirectory()) { Files.createDirectories(to); continue; }
+                Files.createDirectories(to.getParent());
+                try (OutputStream out = Files.newOutputStream(to, StandardOpenOption.CREATE_NEW)) {
+                    remaining -= transfer(sevenZStream(seven, password), out, p, entry.getName(), remaining);
                 }
             }
             p.check(); return Files.move(staging, target).toFile();
         } finally { cleanStage(staging); }
     }
-    public static List<String> rarEntries(File archive, Progress p) throws IOException {
+    private static IOException sevenZFailure(IOException e, String password) {
+        if (e instanceof org.apache.commons.compress.PasswordRequiredException) return new PasswordRequired("El 7z necesita contraseña", e);
+        return password != null ? new PasswordRequired("Contraseña incorrecta o 7z dañado", e) : e;
+    }
+    private static SevenZArchiveEntry nextSevenZ(SevenZFile seven, String password) throws IOException {
+        try { return seven.getNextEntry(); } catch (IOException e) { throw sevenZFailure(e, password); }
+    }
+    /** Reads the current entry; decoding errors are kept apart from disk write errors. */
+    private static InputStream sevenZStream(SevenZFile seven, String password) {
+        return new InputStream() {
+            @Override public int read() throws IOException { try { return seven.read(); } catch (IOException e) { throw sevenZFailure(e, password); } }
+            @Override public int read(byte[] b, int off, int len) throws IOException {
+                try { return seven.read(b, off, len); } catch (IOException e) { throw sevenZFailure(e, password); }
+            }
+        };
+    }
+
+    private static List<String> rarEntries(File archive, Progress p) throws IOException {
         List<String> result = new ArrayList<>();
         try (Archive rar = new Archive(archive)) {
             for (FileHeader entry : rar.getFileHeaders()) {
                 p.check(); if (result.size() >= MAX_ZIP_ENTRIES) throw new IOException("RAR demasiado grande");
                 String name = entry.getFileName().replace('\\', '/'); result.add(validateZipPath(name + (entry.isDirectory() && !name.endsWith("/") ? "/" : "")));
             }
-        } catch (Exception e) { if (e instanceof IOException io) throw io; throw new IOException("No se pudo leer el RAR", e); }
+        } catch (com.github.junrar.exception.RarException e) { throw rarFailure(e, null, "No se pudo leer el RAR"); }
         return result;
     }
-    public static File extractRar(File archive, File destination, Progress p) throws IOException {
-        Path dest = realFolder(destination); String name = archive.getName().replaceFirst("(?i)\\.rar$", "");
-        Path target = unique(dest.toFile(), name.isEmpty() ? "Extraído" : name).toPath();
-        Path staging = Files.createTempDirectory(dest, ".nexo-stage-");
-        try (Archive rar = new Archive(archive)) {
-            int count = 0; Set<Path> seen = new HashSet<>();
+    private static IOException rarFailure(Exception e, String password, String message) {
+        if (password != null) return new PasswordRequired("Contraseña incorrecta o RAR dañado", e);
+        return new IOException(message, e);
+    }
+    private static File extractRar(File archive, File destination, String password, Progress p) throws IOException {
+        Path dest = realFolder(destination);
+        Path target = unique(dest.toFile(), archiveBaseName(archive)).toPath();
+        Path staging = Files.createTempDirectory(dest, STAGE_PREFIX);
+        try (Archive rar = password == null ? new Archive(archive) : new Archive(archive, password)) {
+            if (password == null && rar.isEncrypted()) throw new PasswordRequired("El RAR necesita contraseña", null);
+            int count = 0; long[] remaining = {MAX_ZIP_BYTES}; Set<Path> seen = new HashSet<>();
             for (FileHeader entry : rar.getFileHeaders()) {
                 p.check(); if (++count > MAX_ZIP_ENTRIES) throw new IOException("RAR demasiado grande");
-                String entryName = entry.getFileName().replace('\\', '/'); Path to = staging.resolve(validateZipPath(entryName)).normalize();
-                if (!to.startsWith(staging) || to.equals(staging) || !seen.add(to)) throw new IOException("Ruta RAR ambigua o insegura");
-                if (entry.isDirectory()) Files.createDirectories(to);
-                else {
-                    if (entry.isEncrypted()) throw new IOException("RAR cifrado no compatible; se requiere contraseña");
-                    Files.createDirectories(to.getParent());
-                    try (OutputStream out = Files.newOutputStream(to, StandardOpenOption.CREATE_NEW)) { rar.extractFile(entry, out); }
-                    if (Files.size(to) > MAX_ZIP_BYTES) throw new IOException("RAR excede 20 GiB extraídos");
-                }
+                String name = entry.getFileName().replace('\\', '/');
+                Path to = stagedEntry(staging, name, seen);
+                if (entry.isDirectory()) { Files.createDirectories(to); continue; }
+                if (password == null && entry.isEncrypted()) throw new PasswordRequired("El RAR necesita contraseña", null);
+                Files.createDirectories(to.getParent());
+                // Enforce the limit and cancellation while writing, not after the disk is full.
+                try (OutputStream out = new FilterOutputStream(Files.newOutputStream(to, StandardOpenOption.CREATE_NEW)) {
+                    @Override public void write(byte[] b, int off, int len) throws IOException {
+                        p.check();
+                        if (len > remaining[0]) throw new IOException("Límite de extracción excedido");
+                        out.write(b, off, len); remaining[0] -= len; p.advance(len, name);
+                    }
+                }) { rar.extractFile(entry, out); }
             }
             p.check(); return Files.move(staging, target).toFile();
-        } catch (Exception e) { if (e instanceof IOException io) throw io; throw new IOException("No se pudo extraer el RAR", e); }
+        } catch (com.github.junrar.exception.RarException e) { throw rarFailure(e, password, "No se pudo extraer el RAR"); }
         finally { cleanStage(staging); }
     }
     public static File createZip(List<File> selected, File destination, String name, Progress p) throws IOException {
@@ -434,7 +587,7 @@ public final class FileEngine {
             if (!names.add(from.getFileName().toString())) throw new IOException("Nombres repetidos en el ZIP");
             sources.add(from);
         }
-        Path temp = Files.createTempFile(dir, ".nexo-stage-", ".zip");
+        Path temp = Files.createTempFile(dir, STAGE_PREFIX, ".zip");
         try {
             try (ZipOutputStream out = new ZipOutputStream(Files.newOutputStream(temp))) {
                 for (Path src : sources) zipTree(src, src.getFileName().toString(), out, p);

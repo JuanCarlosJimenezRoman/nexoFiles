@@ -26,6 +26,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.nexofiles.app.core.FileEngine
 import com.nexofiles.app.core.FileItem
+import com.nexofiles.app.core.TEXT_EXTENSIONS
 import com.nexofiles.app.core.formatBytes
 import kotlinx.coroutines.*
 import java.io.File
@@ -42,6 +43,7 @@ private sealed interface Preview {
 
 private suspend fun loadPreview(file: File): Preview = withContext(Dispatchers.IO) {
     try {
+        if (FileEngine.isArchive(file.name)) return@withContext Preview.Zip(FileEngine.archiveEntries(file, FileEngine.NONE))
         when (file.extension.lowercase(Locale.ROOT)) {
             "jpg", "jpeg", "png", "webp", "bmp", "gif" -> {
                 val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -65,11 +67,7 @@ private suspend fun loadPreview(file: File): Preview = withContext(Dispatchers.I
                     }
                 }
             }
-            "zip" -> Preview.Zip(FileEngine.zipEntries(file, FileEngine.NONE))
-            "tar" -> Preview.Zip(FileEngine.tarEntries(file, FileEngine.NONE))
-            "7z" -> Preview.Zip(FileEngine.sevenZEntries(file, FileEngine.NONE))
-            "rar" -> Preview.Zip(FileEngine.rarEntries(file, FileEngine.NONE))
-            "txt", "md", "csv", "json", "xml", "html", "css", "js", "ts", "tsx", "kt", "java", "rs", "py", "sql", "log", "yaml", "yml", "ini", "sh", "gradle", "toml" -> {
+            in TEXT_EXTENSIONS -> {
                 val limit = 64 * 1024
                 val buffer = ByteArray(limit + 1)
                 val read = file.inputStream().use { input ->
@@ -86,7 +84,7 @@ private suspend fun loadPreview(file: File): Preview = withContext(Dispatchers.I
 }
 
 @Composable
-fun PreviewDialog(item: FileItem, onDismiss: () -> Unit, onOpen: () -> Unit, onShare: () -> Unit, onExtract: () -> Unit) {
+fun PreviewDialog(item: FileItem, onDismiss: () -> Unit, onOpen: () -> Unit, onShare: () -> Unit, onExtract: () -> Unit, onEdit: () -> Unit) {
     var preview by remember(item.path) { mutableStateOf<Preview>(Preview.Loading) }
     var zipFolder by remember(item.path) { mutableStateOf("") }
     LaunchedEffect(item.path) { preview = loadPreview(item.file) }
@@ -149,8 +147,9 @@ fun PreviewDialog(item: FileItem, onDismiss: () -> Unit, onOpen: () -> Unit, onS
                 }
                 Spacer(Modifier.height(16.dp))
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    if (item.ext in listOf("zip", "tar", "gz", "7z", "rar")) FilledTonalButton(onClick = onExtract, modifier = Modifier.weight(1f)) { Text("Extraer") }
+                    if (FileEngine.isArchive(item.name)) FilledTonalButton(onClick = onExtract, modifier = Modifier.weight(1f)) { Text("Extraer") }
                     else Button(onClick = onOpen, modifier = Modifier.weight(1f)) { Text("Abrir con") }
+                    if (item.editable) FilledTonalButton(onClick = onEdit, modifier = Modifier.weight(1f)) { Text("Editar") }
                     OutlinedButton(onClick = onShare, modifier = Modifier.weight(1f)) { Text("Compartir") }
                 }
             }

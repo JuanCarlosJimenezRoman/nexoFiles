@@ -10,5 +10,25 @@ PASS ZIP crea, lista y extrae estructura
 PASS bloqueo Zip Slip
 PASS no sigue enlaces simbólicos
 PASS eliminación recursiva explícita
+PASS TAR.GZ, TAR.BZ2, TAR.XZ y archivos sueltos
+PASS ZIP con contraseña
+PASS 7z con LZMA2 y con contraseña
+PASS papelera: origen deducible y restauración
+PASS mover a ruta exacta sin reemplazar
+PASS analizador: grandes, vacías, candidatos y duplicados
+PASS comparación de carpetas
+PASS editor: conserva formato, detecta conflictos y rechaza binarios
+20 pruebas correctas
 
-12 pruebas correctas
+Motor SMB contra un servidor Samba temporal (tools/test-smb.sh)
+PASS errores de acceso claros
+PASS subir una carpeta y no reemplazar
+PASS descargar con contenido y fecha
+PASS cancelar no deja restos en ningún lado
+PASS crear, renombrar y conflictos
+PASS mover y copiar dentro del servidor
+PASS solo lectura
+PASS borrar no sigue enlaces fuera de la carpeta
+PASS acceso de invitado
+PASS detecta la conexión cerrada
+10 pruebas correctas
