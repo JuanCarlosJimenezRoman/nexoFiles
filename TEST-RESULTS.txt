@@ -1,0 +1,14 @@
+PASS validación de nombre y creación
+PASS copia sin reemplazar
+PASS copia recursiva y tamaño
+PASS bloquea destino dentro del origen
+PASS mover y conservar conflictos
+PASS cancelación limpia staging y conserva origen
+PASS renombrar detecta conflicto
+PASS renombrado por lote preserva extensiones
+PASS ZIP crea, lista y extrae estructura
+PASS bloqueo Zip Slip
+PASS no sigue enlaces simbólicos
+PASS eliminación recursiva explícita
+
+12 pruebas correctas
